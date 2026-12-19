@@ -2,7 +2,8 @@ use crate::config;
 use serde::{Deserialize, Serialize};
 use serenity::all::{
     ButtonStyle, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateButton,
-    CreateEmbed, CreateMessage, EditInteractionResponse, EditMessage, Message, MessageId, UserId,
+    CreateEmbed, CreateMessage, EditInteractionResponse, EditMessage, GuildId, Message, MessageId,
+    RoleId, UserId,
 };
 use serenity::http::Http;
 use std::{
@@ -19,6 +20,7 @@ const USER_DAILY_LIMIT: usize = 8;
 const SERVER_PER_MINUTE_LIMIT: usize = 10;
 const SERVER_DAILY_LIMIT: usize = 120;
 const USER_COOLDOWN: Duration = Duration::from_secs(20);
+const UNLIMITED_GEMINI_ROLE_MARKER: &str = "فريق هندسة القيمة";
 const MAX_FILE_BYTES: usize = 6 * 1024 * 1024;
 const MAX_FILES_BYTES: usize = 8 * 1024 * 1024;
 
@@ -97,6 +99,24 @@ fn day_key() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() / 86_400)
         .unwrap_or(0)
+}
+
+async fn has_unlimited_gemini_access(
+    context: &Context,
+    guild_id: Option<GuildId>,
+    role_ids: &[RoleId],
+) -> bool {
+    let Some(guild_id) = guild_id else {
+        return false;
+    };
+    let Ok(roles) = guild_id.roles(&context.http).await else {
+        return false;
+    };
+    role_ids.iter().any(|role_id| {
+        roles
+            .get(role_id)
+            .is_some_and(|role| role.name.contains(UNLIMITED_GEMINI_ROLE_MARKER))
+    })
 }
 
 impl StudyRuntime {
@@ -316,7 +336,7 @@ impl StudyRuntime {
             .and_then(|mut items| items.remove(&user.get()))
     }
 
-    fn can_request(&self, user: UserId) -> Result<(), String> {
+    fn can_request(&self, user: UserId, unlimited_daily_access: bool) -> Result<(), String> {
         let now = Instant::now();
         if let Ok(mut last) = self.user_last_request.lock() {
             if let Some(previous) = last.get(&user.get()) {
@@ -351,7 +371,7 @@ impl StudyRuntime {
             {
                 daily.pop_front();
             }
-            if daily.len() >= SERVER_DAILY_LIMIT {
+            if !unlimited_daily_access && daily.len() >= SERVER_DAILY_LIMIT {
                 return Err(
                     "وصل السيرفر إلى الحد اليومي التجريبي للتحليل. تتجدد الحصة خلال 24 ساعة."
                         .to_owned(),
@@ -370,7 +390,9 @@ impl StudyRuntime {
                 member.ai_day_key = today;
                 member.ai_requests_today = 0;
             }
-            if member.ai_requests_today >= USER_DAILY_LIMIT as u32 {
+            if !unlimited_daily_access
+                && member.ai_requests_today >= USER_DAILY_LIMIT as u32
+            {
                 return Err(format!(
                     "وصلت إلى حدك اليومي: {USER_DAILY_LIMIT} تحليلات. يتجدد الحد في اليوم التالي."
                 ));
@@ -381,8 +403,10 @@ impl StudyRuntime {
         if let Ok(mut minute) = self.server_minute.lock() {
             minute.push_back(now);
         }
-        if let Ok(mut daily) = self.server_daily.lock() {
-            daily.push_back(now);
+        if !unlimited_daily_access {
+            if let Ok(mut daily) = self.server_daily.lock() {
+                daily.push_back(now);
+            }
         }
         Ok(())
     }
@@ -492,8 +516,8 @@ impl StudyRuntime {
                 true,
             )
             .field(
-                "التحليلات اليوم",
-                format!("{}/{}", member.ai_requests_today, USER_DAILY_LIMIT),
+                "طلبات Gemini اليوم",
+                format!("{}", member.ai_requests_today),
                 true,
             )
             .colour(0xF2C500)
@@ -1041,7 +1065,7 @@ pub async fn handle_component(
     }
     if id == "das:assistant:on" {
         runtime.set_opted_out(component.user.id, false);
-        edit_panel(component, context, "تم تفعيل المساعدة الآلية", "سيحلل DAS Bot أسئلتك وملفاتك داخل قنوات الدراسة تلقائيًا. الحد 8 تحليلات يوميًا، مع فاصل 20 ثانية.", menu_components()).await;
+        edit_panel(component, context, "تم تفعيل المساعدة الآلية", "سيحلل DAS Bot أسئلتك وملفاتك داخل قنوات الدراسة تلقائيًا. تطبق حدود الاستخدام حسب رتبتك، مع حماية قصيرة بين الطلبات.", menu_components()).await;
         return true;
     }
     if id == "das:study:board" {
@@ -1312,7 +1336,19 @@ pub async fn handle_component(
                 return true;
             }
             let focus = runtime.focus(component.user.id, component.channel_id);
-            if let Err(error) = runtime.can_request(component.user.id) {
+            let unlimited_daily_access = has_unlimited_gemini_access(
+                context,
+                component.guild_id,
+                component
+                    .member
+                    .as_ref()
+                    .map(|member| member.roles.as_slice())
+                    .unwrap_or(&[]),
+            )
+            .await;
+            if let Err(error) =
+                runtime.can_request(component.user.id, unlimited_daily_access)
+            {
                 edit_panel(
                     component,
                     context,
@@ -1594,7 +1630,17 @@ pub async fn handle_message(
         ).await;
     }
 
-    if let Err(error) = runtime.can_request(message.author.id) {
+    let unlimited_daily_access = has_unlimited_gemini_access(
+        context,
+        message.guild_id,
+        message
+            .member
+            .as_ref()
+            .map(|member| member.roles.as_slice())
+            .unwrap_or(&[]),
+    )
+    .await;
+    if let Err(error) = runtime.can_request(message.author.id, unlimited_daily_access) {
         let _ = message.reply(&context.http, error).await;
         return;
     }
